@@ -19,7 +19,7 @@ cd simple-tts
 
 Os pacotes Python e modelos baixados possuem versão fixa e verificação **SHA-256** (dependências de sistema usam o gerenciador da distribuição):
 - Pacotes Python em [`requirements.lock`](requirements.lock) (`piper-tts==1.9.1`, `onnxruntime==1.32.0`, `numpy==2.5.5`, `flatbuffers==26.12.11`, `packaging==26.4`, `pathvalidate==3.3.1`, `protobuf==7.37.0`), instalados em `~/piper/.venv-simple-tts` com `--require-hashes --no-deps --only-binary=:all:`.
-- Modelos `pt_BR-faber-medium` e `en_US-lessac-medium` fixados no commit `58a8b9408e89ae616f72cdef2df05ebce43aa58d` de `rhasspy/piper-voices`.
+- Modelos `pt_BR-cadu-medium` e `en_US-ryan-medium` fixados no commit `58a8b9408e89ae616f72cdef2df05ebce43aa58d` de `rhasspy/piper-voices`.
 
 ## Atalhos padrão
 
@@ -43,6 +43,6 @@ Os pacotes Python e modelos baixados possuem versão fixa e verificação **SHA-
 
 ## Arquitetura
 
-- Um único executável [`src/tts`](src/tts) atua como cliente e daemon (`--daemon`), mantendo `PiperVoice` em memória (sem arquivos `.wav` temporários) com descarregamento automático após 10 min sem uso (`SIMPLE_TTS_IDLE_TIMEOUT`).
+- Um único executável [`src/tts`](src/tts) atua como cliente e daemon (`--daemon`), mantendo `PiperVoice` em memória (sem arquivos `.wav` temporários) com threads do ONNX Runtime ajustadas aos núcleos físicos (`SIMPLE_TTS_THREADS`) e descarregamento automático após 10 min sem uso (`SIMPLE_TTS_IDLE_TIMEOUT`).
 - Comunicação via socket Unix (`0600`) com lock exclusivo (`flock`) em diretório privado (`0700`) isolado por diretório de instalação.
-- Textos longos são divididos em trechos (primeiro trecho curto); enquanto um toca em `pw-cat` (fallback para `aplay`), o próximo é sintetizado em sequência.
+- Textos longos são divididos em trechos (primeiro trecho curto de até 60 caracteres) com streaming imediato por sub-frase para `pw-cat` (fallback para `aplay`), reduzindo a latência até o primeiro áudio.

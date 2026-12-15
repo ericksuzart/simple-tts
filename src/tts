@@ -23,8 +23,8 @@ SCRIPT_PATH = os.path.realpath(__file__)
 SCRIPT_DIR = os.path.dirname(SCRIPT_PATH)
 VENV_PYTHON = os.path.join(SCRIPT_DIR, ".venv-simple-tts", "bin", "python")
 MODELS = {
-    "pt": os.path.join(SCRIPT_DIR, "pt_BR-faber-medium.onnx"),
-    "en": os.path.join(SCRIPT_DIR, "en_US-lessac-medium.onnx"),
+    "pt": os.path.join(SCRIPT_DIR, "pt_BR-cadu-medium.onnx"),
+    "en": os.path.join(SCRIPT_DIR, "en_US-ryan-medium.onnx"),
 }
 MAX_REQ_BYTES = 1_000_000
 
@@ -39,6 +39,46 @@ def _idle_timeout() -> int:
         pass
     print(f"[tts] SIMPLE_TTS_IDLE_TIMEOUT inválido ({raw!r}); usando 600s.", file=sys.stderr, flush=True)
     return 600
+
+
+def _ort_threads() -> int:
+    raw = os.environ.get("SIMPLE_TTS_THREADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+        print(f"[tts] SIMPLE_TTS_THREADS inválido ({raw!r}); detectando núcleos físicos.", file=sys.stderr, flush=True)
+    cores: set[tuple[str, str]] = set()
+    sys_cpu = "/sys/devices/system/cpu"
+    try:
+        for entry in os.listdir(sys_cpu):
+            if not (entry.startswith("cpu") and entry[3:].isdigit()):
+                continue
+            topo = os.path.join(sys_cpu, entry, "topology")
+            with open(os.path.join(topo, "physical_package_id")) as f1, open(os.path.join(topo, "core_id")) as f2:
+                cores.add((f1.read().strip(), f2.read().strip()))
+    except OSError:
+        pass
+    phys = len(cores) if cores else max(1, (os.cpu_count() or 2) // 2)
+    return max(1, min(phys, 8))
+
+
+def _load_voice(model_path: str):
+    import onnxruntime as ort
+    from piper_tts import PiperVoice
+    from piper_tts.config import PiperConfig
+
+    with open(model_path + ".json", encoding="utf-8") as fh:
+        config = PiperConfig.from_dict(json.load(fh))
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = _ort_threads()
+    opts.inter_op_num_threads = 1
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+    return PiperVoice(session=session, config=config)
 
 
 def _private_dir(path: str) -> str:
@@ -111,17 +151,19 @@ def chunk_text(text: str) -> list[str]:
         for sent in (s.strip() for s in re.split(r"(?<=[.!?…;])\s+", block) if s.strip()):
             pos, n = 0, len(sent)
             while pos < n:
-                limit = 110 if not chunks else 240
+                first = not chunks
+                limit = 60 if first else 240
+                min_cut = 24 if first else 35
                 if n - pos <= limit:
                     chunks.append(sent[pos:].strip())
                     break
                 win = sent[pos : pos + limit]
-                cuts = [m.end() for m in re.finditer(r"[,:—\-]\s+", win) if m.end() >= 35]
+                cuts = [m.end() for m in re.finditer(r"[,:—\-]\s+", win) if m.end() >= min_cut]
                 if cuts:
                     cut = pos + cuts[-1]
                 else:
                     sp = win.rfind(" ")
-                    cut = pos + sp + 1 if sp >= 35 else pos + limit
+                    cut = pos + sp + 1 if sp >= min_cut else pos + limit
                 if piece := sent[pos:cut].strip():
                     chunks.append(piece)
                 pos = cut
@@ -139,22 +181,29 @@ class VoiceSlot:
         self.lock = threading.Lock()
         self.last_used = 0.0
 
-    def synthesize(self, text: str, cancel: threading.Event | None = None) -> tuple[int, int, bytes] | None:
+    def synthesize_stream(self, text: str, cancel: threading.Event | None = None):
         with self.lock:
             if self.stop_ev.is_set() or (cancel is not None and cancel.is_set()):
-                return None
+                return
             self.last_used = time.monotonic()
             if self.voice is None:
-                from piper_tts import PiperVoice
-                self.voice = PiperVoice.load(self.model_path, config_path=self.model_path + ".json")
-            parts, rate, ch = [], 22050, 1
+                self.voice = _load_voice(self.model_path)
             for chunk in self.voice.synthesize(text):
                 if self.stop_ev.is_set() or (cancel is not None and cancel.is_set()):
-                    return None
-                rate, ch = chunk.sample_rate, chunk.sample_channels
-                parts.append(chunk.audio_int16_bytes)
+                    return
+                pcm = chunk.audio_int16_bytes
+                if pcm:
+                    self.last_used = time.monotonic()
+                    yield chunk.sample_rate, chunk.sample_channels, pcm
             self.last_used = time.monotonic()
-            return rate, ch, b"".join(parts)
+
+    def synthesize(self, text: str, cancel: threading.Event | None = None) -> tuple[int, int, bytes] | None:
+        parts, rate, ch = [], 22050, 1
+        for rate, ch, pcm in self.synthesize_stream(text, cancel):
+            parts.append(pcm)
+        if not parts:
+            return None
+        return rate, ch, b"".join(parts)
 
     def unload(self, idle_only: bool = False, now: float = 0.0) -> None:
         if self.voice is None or (idle_only and (now - self.last_used) <= self.idle_timeout):
@@ -230,13 +279,14 @@ class Daemon:
     def _run_job(self, cancel: threading.Event, slot: VoiceSlot, chunks: list[str]) -> None:
         q: queue.Queue[tuple[int, int, bytes] | None] = queue.Queue(maxsize=4)
 
-        def put(item: tuple[int, int, bytes] | None) -> None:
+        def put(item: tuple[int, int, bytes] | None) -> bool:
             while not cancel.is_set() and not self.stop_ev.is_set():
                 try:
                     q.put(item, timeout=0.1)
-                    return
+                    return True
                 except queue.Full:
                     pass
+            return False
 
         def produce() -> None:
             try:
@@ -244,13 +294,12 @@ class Daemon:
                     if cancel.is_set() or self.stop_ev.is_set():
                         break
                     try:
-                        res = slot.synthesize(c, cancel)
+                        for res in slot.synthesize_stream(c, cancel):
+                            if not put(res):
+                                return
                     except Exception as exc:
                         print(f"[tts] erro na síntese: {exc}", file=sys.stderr, flush=True)
                         break
-                    if res is None:
-                        break
-                    put(res)
             finally:
                 put(None)
 

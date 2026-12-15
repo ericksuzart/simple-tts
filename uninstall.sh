@@ -50,8 +50,8 @@ rm -f -- "$INSTALL_DIR/tts" "$INSTALL_DIR/tts.sh" "$INSTALL_DIR/tts_daemon.py" "
 if [[ "$PURGE" -eq 1 ]]; then
     echo "==> Removendo modelos e ambiente dedicados em $INSTALL_DIR..."
     for f in \
-        pt_BR-faber-medium.onnx pt_BR-faber-medium.onnx.json \
-        en_US-lessac-medium.onnx en_US-lessac-medium.onnx.json \
+        pt_BR-cadu-medium.onnx pt_BR-cadu-medium.onnx.json \
+        en_US-ryan-medium.onnx en_US-ryan-medium.onnx.json \
         .simple-tts-lock.sha256 .simple-tts-manifest; do
         [[ ! -L "$INSTALL_DIR/$f" ]] && rm -f -- "$INSTALL_DIR/$f"
     done

@@ -10,10 +10,10 @@ VOICES_COMMIT="58a8b9408e89ae616f72cdef2df05ebce43aa58d"
 VOICES_BASE="https://huggingface.co/rhasspy/piper-voices/resolve/${VOICES_COMMIT}"
 
 MODELS=(
-    "pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx|75e913eb463db0b6ac7ddf68d3e4c9ac19ace36dc3b710a81039b448352b8ffc"
-    "pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx.json|6b6801319e5a70aa4d75c63343515f55d1cd671ecd1ac511586bc16216812261"
-    "en/en_US/lessac/medium/en_US-lessac-medium.onnx|5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f"
-    "en/en_US/lessac/medium/en_US-lessac-medium.onnx.json|efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0"
+    "pt/pt_BR/cadu/medium/pt_BR-cadu-medium.onnx|d5a662e3f606d5a49dd29ba9ce90c304ae45dd9543f8b0c773bcb0de282499de"
+    "pt/pt_BR/cadu/medium/pt_BR-cadu-medium.onnx.json|28c27ae86debf5e304176c5be533bbb3a483e456f42272eeb7dbfede48dae741"
+    "en/en_US/ryan/medium/en_US-ryan-medium.onnx|33b53106e049f68a51f014e4fa10bf5a04e0f7d6668692dc05228cc4554c1d71"
+    "en/en_US/ryan/medium/en_US-ryan-medium.onnx.json|d29061675e660113d51f81650e922134d94cab750271f9ce2bcb05121f925a60"
 )
 
 FORCE=0
