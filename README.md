@@ -1,10 +1,12 @@
 # simple-tts
 
-Leitor TTS offline para Linux com **Piper (`piper-tts` 1.9.1)** em memória e atalhos automáticos no **GNOME**.
+Leitor TTS offline para Linux escrito em **Rust** usando modelos **Piper VITS**
+via **ONNX Runtime 1.32.0** em memória, com atalhos automáticos no **GNOME**.
 
 ## Requisitos
 
-- Linux (`x86_64` ou `aarch64`), Python 3.12+ com `venv`/`ensurepip`
+- Linux (`x86_64` ou `aarch64`), toolchain **Rust / Cargo** (para compilar)
+- `libespeak-ng1` (fonemização IPA via FFI dinâmico)
 - Wayland (`wl-clipboard`) ou X11 (`xsel` / `xclip`)
 - Áudio PipeWire (`pw-cat`) ou ALSA (`aplay`)
 - GNOME (`gsettings`) para atalhos automáticos (opcional)
@@ -17,8 +19,10 @@ cd simple-tts
 ./install.sh
 ```
 
-Os pacotes Python e modelos baixados possuem versão fixa e verificação **SHA-256** (dependências de sistema usam o gerenciador da distribuição):
-- Pacotes Python em [`requirements.lock`](requirements.lock) (`piper-tts==1.9.1`, `onnxruntime==1.32.0`, `numpy==2.5.5`, `flatbuffers==26.12.11`, `packaging==26.4`, `pathvalidate==3.3.1`, `protobuf==7.37.0`), instalados em `~/piper/.venv-simple-tts` com `--require-hashes --no-deps --only-binary=:all:`.
+Todos os artefatos possuem versão fixa e verificação **SHA-256** (no download e na revalidação dos arquivos instalados; dependências de sistema usam o gerenciador da distribuição):
+- Crates Rust travadas em [`Cargo.lock`](Cargo.lock) (`cargo build --release --locked`), gerando um único binário nativo (~1 MB).
+- `libonnxruntime.so` **1.32.0** oficial (`microsoft/onnxruntime`) verificada por SHA-256.
+- Dados fonéticos `espeak-ng-data` da release oficial `OHF-Voice/piper1-gpl v1.9.1` verificados por SHA-256.
 - Modelos `pt_BR-cadu-medium` e `en_US-ryan-medium` fixados no commit `58a8b9408e89ae616f72cdef2df05ebce43aa58d` de `rhasspy/piper-voices`.
 
 ## Atalhos padrão
@@ -39,10 +43,19 @@ Os pacotes Python e modelos baixados possuem versão fixa e verificação **SHA-
 ```
 
 - `./install.sh [--dir DIR] [--force] [--no-shortcuts] [--pt-key K] [--en-key K] [--stop-key K]`
-- `./uninstall.sh [--dir DIR] [--purge]` (`--purge` remove apenas `.venv-simple-tts` e os modelos gerenciados)
+- `./uninstall.sh [--dir DIR] [--purge]` (`--purge` remove apenas o runtime dedicado e os modelos instalados pelo `simple-tts`)
+
+### Variáveis de ambiente
+
+- `SIMPLE_TTS_DIR`: diretório padrão de instalação usado por `install.sh` / `uninstall.sh` (padrão: `~/piper`).
+- `SIMPLE_TTS_THREADS`: inteiro positivo para `intra_op_num_threads` do ONNX Runtime, limitado às CPUs disponíveis (padrão: núcleos físicos detectados, entre 1 e 8).
+- `SIMPLE_TTS_IDLE_TIMEOUT`: tempo de inatividade em segundos (inteiro positivo) antes de descarregar as vozes da RAM (padrão: `600`).
+- `ESPEAK_DATA_PATH`: diretório alternativo opcional de `espeak-ng-data`.
+- `ORT_DYLIB_PATH`: caminho alternativo opcional para `libonnxruntime.so`.
 
 ## Arquitetura
 
-- Um único executável [`src/tts`](src/tts) atua como cliente e daemon (`--daemon`), mantendo `PiperVoice` em memória (sem arquivos `.wav` temporários) com threads do ONNX Runtime ajustadas aos núcleos físicos (`SIMPLE_TTS_THREADS`) e descarregamento automático após 10 min sem uso (`SIMPLE_TTS_IDLE_TIMEOUT`).
-- Comunicação via socket Unix (`0600`) com lock exclusivo (`flock`) em diretório privado (`0700`) isolado por diretório de instalação.
-- Textos longos são divididos em trechos (primeiro trecho curto de até 60 caracteres) com streaming imediato por sub-frase para `pw-cat` (fallback para `aplay`), reduzindo a latência até o primeiro áudio.
+- Um único binário Rust [`src/main.rs`](src/main.rs) atua como cliente CLI nativo, daemon persistente (`--daemon`) e configurador de atalhos GNOME (`setup-shortcuts` / `remove-shortcuts`).
+- O cliente CLI não carrega ONNX Runtime nem `libespeak-ng`; apenas o daemon carrega `.libonnxruntime-simple-tts.so` dinamicamente (`ort` `load-dynamic`) e mantém as sessões em memória.
+- Comunicação via socket Unix (`0600`) com `poll()`, prazo absoluto por requisição, lock exclusivo (`flock`) em diretório privado (`0700`) isolado por diretório de instalação.
+- Textos longos são divididos em trechos (primeiro trecho de até 60 caracteres) com streaming imediato por frase para `pw-cat` (fallback para `aplay`) e cancelamento não-bloqueante.
