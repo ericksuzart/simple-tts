@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""Low-latency local Piper TTS (CLI client + persistent in-memory daemon)."""
+
+from __future__ import annotations
+
+import fcntl
+import gc
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+SCRIPT_PATH = os.path.realpath(__file__)
+SCRIPT_DIR = os.path.dirname(SCRIPT_PATH)
+VENV_PYTHON = os.path.join(SCRIPT_DIR, ".venv-simple-tts", "bin", "python")
+MODELS = {
+    "pt": os.path.join(SCRIPT_DIR, "pt_BR-faber-medium.onnx"),
+    "en": os.path.join(SCRIPT_DIR, "en_US-lessac-medium.onnx"),
+}
+MAX_REQ_BYTES = 1_000_000
+
+
+def _idle_timeout() -> int:
+    raw = os.environ.get("SIMPLE_TTS_IDLE_TIMEOUT", "600")
+    try:
+        val = int(raw)
+        if val > 0:
+            return val
+    except ValueError:
+        pass
+    print(f"[tts] SIMPLE_TTS_IDLE_TIMEOUT inválido ({raw!r}); usando 600s.", file=sys.stderr, flush=True)
+    return 600
+
+
+def _private_dir(path: str) -> str:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+        st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise RuntimeError(f"Diretório de runtime inseguro: {path}")
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
+        if os.lstat(path).st_mode & 0o077:
+            raise RuntimeError(f"Não foi possível restringir permissões de: {path}")
+    return path
+
+
+def runtime_dir(install_dir: str = SCRIPT_DIR) -> str:
+    uid = os.getuid()
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    base = None
+    if xdg:
+        try:
+            st = os.lstat(xdg)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == uid and not (st.st_mode & 0o077):
+                base = os.path.join(xdg, "simple-tts")
+        except OSError:
+            pass
+    root = _private_dir(base or f"/tmp/simple-tts-{uid}")
+    scope = hashlib.sha256(os.path.realpath(install_dir).encode()).hexdigest()[:12]
+    return _private_dir(os.path.join(root, scope))
+
+
+def terminate_proc(proc: subprocess.Popen | None, timeout: float = 0.5) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def player_cmds(rate: int, ch: int) -> list[list[str]]:
+    cmds: list[list[str]] = []
+    if shutil.which("pw-cat"):
+        cmds.append(["pw-cat", "-p", "--rate", str(rate), "--channels", str(ch), "--format", "s16", "--latency", "30ms", "-P", "node.name=piper-tts", "-"])
+    if shutil.which("aplay"):
+        cmds.append(["aplay", "-q", "-B", "50000", "-r", str(rate), "-c", str(ch), "-f", "S16_LE", "-t", "raw", "-"])
+    return cmds
+
+
+def chunk_text(text: str) -> list[str]:
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+    text = re.sub(r"\n{2,}", "\n\n", text)
+    text = re.sub(r"(?<![.!?:;…\n])\n(?!\n)", " ", text)
+    text = re.sub(r"[ \t]+", " ", text)
+
+    chunks: list[str] = []
+    for block in (b.strip() for b in text.split("\n") if b.strip()):
+        for sent in (s.strip() for s in re.split(r"(?<=[.!?…;])\s+", block) if s.strip()):
+            pos, n = 0, len(sent)
+            while pos < n:
+                limit = 110 if not chunks else 240
+                if n - pos <= limit:
+                    chunks.append(sent[pos:].strip())
+                    break
+                win = sent[pos : pos + limit]
+                cuts = [m.end() for m in re.finditer(r"[,:—\-]\s+", win) if m.end() >= 35]
+                if cuts:
+                    cut = pos + cuts[-1]
+                else:
+                    sp = win.rfind(" ")
+                    cut = pos + sp + 1 if sp >= 35 else pos + limit
+                if piece := sent[pos:cut].strip():
+                    chunks.append(piece)
+                pos = cut
+                while pos < n and sent[pos].isspace():
+                    pos += 1
+    return chunks
+
+
+class VoiceSlot:
+    def __init__(self, model_path: str, stop_ev: threading.Event, idle_timeout: int):
+        self.model_path = model_path
+        self.stop_ev = stop_ev
+        self.idle_timeout = idle_timeout
+        self.voice = None
+        self.lock = threading.Lock()
+        self.last_used = 0.0
+
+    def synthesize(self, text: str, cancel: threading.Event | None = None) -> tuple[int, int, bytes] | None:
+        with self.lock:
+            if self.stop_ev.is_set() or (cancel is not None and cancel.is_set()):
+                return None
+            self.last_used = time.monotonic()
+            if self.voice is None:
+                from piper_tts import PiperVoice
+                self.voice = PiperVoice.load(self.model_path, config_path=self.model_path + ".json")
+            parts, rate, ch = [], 22050, 1
+            for chunk in self.voice.synthesize(text):
+                if self.stop_ev.is_set() or (cancel is not None and cancel.is_set()):
+                    return None
+                rate, ch = chunk.sample_rate, chunk.sample_channels
+                parts.append(chunk.audio_int16_bytes)
+            self.last_used = time.monotonic()
+            return rate, ch, b"".join(parts)
+
+    def unload(self, idle_only: bool = False, now: float = 0.0) -> None:
+        if self.voice is None or (idle_only and (now - self.last_used) <= self.idle_timeout):
+            return
+        with self.lock:
+            if self.voice is not None and (not idle_only or (now - self.last_used) > self.idle_timeout):
+                self.voice = None
+                gc.collect()
+
+
+class Daemon:
+    def __init__(self, rdir: str):
+        self.sock_path = os.path.join(rdir, "daemon.sock")
+        self.lock_path = os.path.join(rdir, "daemon.lock")
+        self.stop_ev = threading.Event()
+        timeout = _idle_timeout()
+        self.voices = {
+            k: VoiceSlot(p, self.stop_ev, timeout)
+            for k, p in MODELS.items()
+            if os.path.isfile(p) and os.path.isfile(p + ".json")
+        }
+        self.state_lock = threading.Lock()
+        self.cancel_ev: threading.Event | None = None
+        self.player: subprocess.Popen[bytes] | None = None
+
+    def stop_playback(self, new_cancel: threading.Event | None = None) -> None:
+        with self.state_lock:
+            prev_ev, prev_p = self.cancel_ev, self.player
+            self.cancel_ev, self.player = new_cancel, None
+        if prev_ev:
+            prev_ev.set()
+        terminate_proc(prev_p)
+
+    def speak(self, lang: str, text: str) -> tuple[bool, str]:
+        slot = self.voices.get(lang)
+        if slot is None:
+            return False, f"modelo indisponível para idioma '{lang}'"
+        chunks = chunk_text(text)
+        if not chunks:
+            return True, ""
+        cancel = threading.Event()
+        self.stop_playback(cancel)
+        threading.Thread(target=self._run_job, args=(cancel, slot, chunks), daemon=True).start()
+        return True, ""
+
+    def _start_player(self, cancel: threading.Event, rate: int, ch: int, pcm: bytes) -> subprocess.Popen[bytes] | None:
+        for cmd in player_cmds(rate, ch):
+            if cancel.is_set() or self.stop_ev.is_set():
+                return None
+            proc = None
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=sys.stderr)
+                with self.state_lock:
+                    if cancel.is_set() or self.stop_ev.is_set():
+                        terminate_proc(proc)
+                        return None
+                    self.player = proc
+                assert proc.stdin is not None
+                proc.stdin.write(pcm)
+                proc.stdin.flush()
+                time.sleep(0.03)
+                if proc.poll() not in (None, 0):
+                    raise RuntimeError(f"{cmd[0]} retornou {proc.returncode}")
+                return proc
+            except Exception as exc:
+                print(f"[tts] player '{cmd[0]}' falhou: {exc}", file=sys.stderr, flush=True)
+                terminate_proc(proc)
+                with self.state_lock:
+                    if self.player is proc:
+                        self.player = None
+        return None
+
+    def _run_job(self, cancel: threading.Event, slot: VoiceSlot, chunks: list[str]) -> None:
+        q: queue.Queue[tuple[int, int, bytes] | None] = queue.Queue(maxsize=4)
+
+        def put(item: tuple[int, int, bytes] | None) -> None:
+            while not cancel.is_set() and not self.stop_ev.is_set():
+                try:
+                    q.put(item, timeout=0.1)
+                    return
+                except queue.Full:
+                    pass
+
+        def produce() -> None:
+            try:
+                for c in chunks:
+                    if cancel.is_set() or self.stop_ev.is_set():
+                        break
+                    try:
+                        res = slot.synthesize(c, cancel)
+                    except Exception as exc:
+                        print(f"[tts] erro na síntese: {exc}", file=sys.stderr, flush=True)
+                        break
+                    if res is None:
+                        break
+                    put(res)
+            finally:
+                put(None)
+
+        prod = threading.Thread(target=produce, daemon=True)
+        prod.start()
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            while not cancel.is_set() and not self.stop_ev.is_set():
+                try:
+                    item = q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is None or cancel.is_set() or self.stop_ev.is_set():
+                    break
+                rate, ch, pcm = item
+                if not pcm:
+                    continue
+                if proc is None:
+                    proc = self._start_player(cancel, rate, ch, pcm)
+                    if proc is None:
+                        break
+                else:
+                    try:
+                        assert proc.stdin is not None
+                        proc.stdin.write(pcm)
+                        proc.stdin.flush()
+                    except OSError as exc:
+                        print(f"[tts] falha ao escrever no player (rc={proc.poll()}): {exc}", file=sys.stderr, flush=True)
+                        break
+        finally:
+            cancel.set()
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                if not self.stop_ev.is_set() and self.cancel_ev is cancel:
+                    try:
+                        proc.wait()
+                    except OSError:
+                        pass
+                else:
+                    terminate_proc(proc)
+                with self.state_lock:
+                    if self.player is proc:
+                        self.player = None
+            prod.join(timeout=1.0)
+
+    def check(self) -> tuple[bool, str]:
+        cmds = player_cmds(22050, 1)
+        if not cmds:
+            return False, "nenhum player encontrado (pw-cat ou aplay)"
+        last_err = ""
+        for cmd in cmds:
+            try:
+                r = subprocess.run(cmd, input=b"\x00" * 882, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=3.0)
+                if r.returncode == 0:
+                    break
+                last_err = f"{cmd[0]} código {r.returncode}"
+            except Exception as exc:
+                last_err = f"{cmd[0]}: {exc}"
+        else:
+            return False, f"nenhum player funcional ({last_err})"
+
+        if missing := [k for k in MODELS if k not in self.voices]:
+            return False, f"modelos ausentes: {', '.join(missing)}"
+        for lang, slot in self.voices.items():
+            try:
+                res = slot.synthesize("ok.")
+                if res is None or res[0] <= 0 or res[1] <= 0 or not res[2]:
+                    return False, f"síntese vazia ({lang})"
+            except Exception as exc:
+                return False, f"falha ao sintetizar '{lang}': {exc}"
+        return True, ""
+
+    def _handle(self, conn: socket.socket) -> dict:
+        conn.settimeout(2.0)
+        buf = bytearray()
+        while chunk := conn.recv(65536):
+            buf.extend(chunk)
+            if len(buf) > MAX_REQ_BYTES:
+                return {"ok": False, "error": "solicitação excede 1 MB"}
+        if not buf:
+            return {}
+        req = json.loads(buf.decode())
+        if not isinstance(req, dict) or not isinstance(req.get("action"), str):
+            return {"ok": False, "error": "JSON inválido"}
+        act = req["action"]
+        if act == "ping":
+            return {"ok": True}
+        if act == "stop":
+            self.stop_playback()
+            return {"ok": True}
+        if act == "shutdown":
+            self.stop_ev.set()
+            return {"ok": True}
+        if act == "check":
+            ok, err = self.check()
+            return {"ok": ok, "error": err}
+        if act == "speak":
+            lang, text = req.get("lang", "pt"), req.get("text", "")
+            if not isinstance(lang, str) or not isinstance(text, str):
+                return {"ok": False, "error": "'lang' e 'text' devem ser strings"}
+            text.encode("utf-8")
+            ok, err = self.speak(lang, text)
+            return {"ok": ok, "error": err}
+        return {"ok": False, "error": f"ação desconhecida: {act}"}
+
+    def serve(self) -> None:
+        os.umask(0o077)
+        lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock_fd)
+            return
+        srv = None
+        try:
+            if os.path.exists(self.sock_path):
+                os.unlink(self.sock_path)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(self.sock_path)
+            os.chmod(self.sock_path, 0o600)
+            srv.listen(8)
+            srv.settimeout(1.0)
+
+            def _reaper() -> None:
+                while not self.stop_ev.wait(30.0):
+                    now = time.monotonic()
+                    for v in self.voices.values():
+                        v.unload(idle_only=True, now=now)
+
+            threading.Thread(target=_reaper, daemon=True).start()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                signal.signal(sig, lambda *_: self.stop_ev.set())
+            while not self.stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    try:
+                        reply = self._handle(conn)
+                    except Exception as exc:
+                        print(f"[tts] erro de conexão: {exc}", file=sys.stderr, flush=True)
+                        reply = {"ok": False, "error": str(exc)}
+                    if reply:
+                        try:
+                            conn.sendall(json.dumps(reply, ensure_ascii=False).encode("utf-8", "replace"))
+                        except Exception:
+                            pass
+        finally:
+            self.stop_ev.set()
+            self.stop_playback()
+            for v in self.voices.values():
+                v.unload()
+            if srv is not None:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
+def read_selection() -> tuple[str, str]:
+    x11 = [c for c in (["xsel", "-o"], ["xclip", "-o", "-selection", "primary"]) if shutil.which(c[0])]
+    cmds = ([["wl-paste", "--primary", "--no-newline"]] if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste") else [])
+    cmds += x11 if (not os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")) else []
+    if not cmds:
+        return "", f"instale {'wl-clipboard' if os.environ.get('WAYLAND_DISPLAY') else 'xsel ou xclip'}"
+    had_ok, last_err = False, ""
+    for cmd in cmds:
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=0.8)
+        except Exception as exc:
+            last_err = f"{cmd[0]}: {exc}"
+            continue
+        if r.returncode == 0:
+            had_ok = True
+            if text := r.stdout.decode("utf-8", "replace").strip():
+                return text, ""
+        else:
+            err = r.stderr.decode("utf-8", "replace").strip()
+            if not err or "nothing is copied" in err.lower() or "no selection" in err.lower():
+                had_ok = True
+            else:
+                last_err = f"{cmd[0]}: {err}"
+    return "", "" if had_ok else (last_err or "falha ao ler seleção")
+
+
+def rpc(sock: str, payload: dict, timeout: float = 2.0) -> dict | None:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(sock)
+            s.sendall(json.dumps(payload, ensure_ascii=False).encode())
+            s.shutdown(socket.SHUT_WR)
+            buf = bytearray()
+            while data := s.recv(4096):
+                buf.extend(data)
+            if not buf:
+                return {"ok": False, "error": "sem resposta"}
+            reply = json.loads(buf.decode("utf-8"))
+            if not isinstance(reply, dict):
+                return {"ok": False, "error": "resposta JSON inválida"}
+            return reply
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def start_daemon(rdir: str, sock: str) -> bool:
+    py = VENV_PYTHON if os.path.isfile(VENV_PYTHON) and os.access(VENV_PYTHON, os.X_OK) else sys.executable
+    log = os.path.join(rdir, "daemon.log")
+    with open(log, "ab") as lf:
+        os.chmod(log, 0o600)
+        subprocess.Popen([py, SCRIPT_PATH, "--daemon"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=lf, start_new_session=True, close_fds=True)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if (r := rpc(sock, {"action": "ping"}, 0.5)) and r.get("ok"):
+            return True
+        time.sleep(0.03)
+    return False
+
+
+def wait_stopped(rdir: str, timeout: float = 5.0) -> bool:
+    lock = os.path.join(rdir, "daemon.lock")
+    deadline = time.monotonic() + timeout
+    while os.path.exists(lock) and time.monotonic() < deadline:
+        try:
+            fd = os.open(lock, os.O_RDWR)
+        except FileNotFoundError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        except BlockingIOError:
+            time.sleep(0.05)
+        finally:
+            os.close(fd)
+    return not os.path.exists(lock)
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print("Uso: tts {pt|en [texto...]|stop|ping|check|shutdown}", file=sys.stderr)
+        return 0 if len(sys.argv) >= 2 else 1
+    act = sys.argv[1]
+    rdir = runtime_dir()
+    if act == "--daemon":
+        Daemon(rdir).serve()
+        return 0
+    sock = os.path.join(rdir, "daemon.sock")
+
+    if act in ("stop", "shutdown"):
+        resp = rpc(sock, {"action": act})
+        if resp is not None and not resp.get("ok"):
+            print(f"Erro ({act}): {resp.get('error', 'falha')}", file=sys.stderr)
+            return 1
+        if act == "shutdown" and not wait_stopped(rdir):
+            print("Erro (shutdown): daemon não liberou o lock.", file=sys.stderr)
+            return 1
+        return 0
+
+    if act in ("ping", "check"):
+        timeout, req = (60.0 if act == "check" else 2.0), {"action": act}
+    elif act in MODELS:
+        if len(sys.argv) > 2:
+            text = " ".join(sys.argv[2:])
+        else:
+            text, err = read_selection()
+            if err:
+                print(f"Erro ao ler seleção: {err}", file=sys.stderr)
+                return 1
+        if not text.strip():
+            return 0
+        timeout, req = 2.0, {"action": "speak", "lang": act, "text": text}
+    else:
+        print(f"Ação desconhecida: '{act}'. Use: pt, en, stop, ping, check, shutdown.", file=sys.stderr)
+        return 1
+
+    resp = rpc(sock, req, timeout)
+    if resp is None:
+        if not start_daemon(rdir, sock):
+            print(f"Erro: falha ao iniciar daemon (veja {os.path.join(rdir, 'daemon.log')})", file=sys.stderr)
+            return 1
+        resp = rpc(sock, req, timeout)
+    if not resp or not resp.get("ok"):
+        print(f"Erro ({act}): {(resp or {}).get('error', 'sem resposta')}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

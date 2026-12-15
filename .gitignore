@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.wav
+*.onnx
+*.onnx.json
+*.part*
+.venv/
+.venv-simple-tts/
+.simple-tts-*
