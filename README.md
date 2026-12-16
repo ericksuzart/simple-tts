@@ -53,6 +53,29 @@ Todos os artefatos possuem versão fixa e verificação **SHA-256** (no download
 - `ESPEAK_DATA_PATH`: diretório alternativo opcional de `espeak-ng-data`.
 - `ORT_DYLIB_PATH`: caminho alternativo opcional para `libonnxruntime.so`.
 
+## Desempenho e memória
+
+Medido em um notebook modesto, **apenas CPU** (**Intel Core i5-8350U**, 4 núcleos, 8 GB RAM):
+
+### Velocidade
+
+| Texto              | Começa a falar (PT / EN) | Gera tudo (PT / EN) |   Áudio (PT / EN) | Velocidade |
+| :----------------- | -----------------------: | ------------------: | ----------------: | ---------: |
+| **50 caracteres**  |        ~0,30 s / ~0,23 s |   ~0,32 s / ~0,25 s |   ~3,5 s / ~2,8 s |       ~11× |
+| **100 caracteres** |        ~0,24 s / ~0,18 s |   ~0,39 s / ~0,36 s |   ~6,4 s / ~5,7 s |       ~16× |
+| **200 caracteres** |        ~0,20 s / ~0,19 s |   ~0,79 s / ~0,76 s | ~12,6 s / ~11,1 s |       ~15× |
+| **500 caracteres** |        ~0,25 s / ~0,18 s |   ~2,02 s / ~1,69 s | ~30,4 s / ~26,5 s |       ~15× |
+
+- **Início rápido:** mesmo em textos longos, a voz começa em **~0,2–0,3 s** enquanto o restante é gerado em segundo plano.
+- **Primeira leitura:** após ligar o PC ou após 10 min sem uso, leva ~0,7 s extras para carregar o modelo na RAM.
+
+### Memória RAM
+
+- **Em espera (sem uso):** ~3 MB
+- **1 idioma carregado:** ~128 MB
+- **2 idiomas carregados (uso normal):** ~233 MB
+- **Pico após textos longos (500+ caracteres):** até ~770 MB, voltando para ~3 MB após 10 min sem uso (`SIMPLE_TTS_IDLE_TIMEOUT`).
+
 ## Arquitetura
 
 - Um único binário Rust [`src/main.rs`](src/main.rs) atua como cliente CLI nativo, daemon persistente (`--daemon`) e configurador de atalhos GNOME (`setup-shortcuts` / `remove-shortcuts`).
